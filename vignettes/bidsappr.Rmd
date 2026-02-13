@@ -1,0 +1,367 @@
+---
+title: "Getting started with bidsappr"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Getting started with bidsappr}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>"
+)
+library(bidsappr)
+```
+
+A [BIDS App](https://bids-apps.neuroimaging.io/) is a containerized
+neuroimaging pipeline with a standard command-line interface. Every BIDS
+App accepts the same three positional arguments — an input dataset, an
+output directory, and an analysis level — and runs inside Docker or
+Singularity on any machine.
+
+bidsappr lets you build one by writing a single R function.
+
+## What you write
+
+Here is a complete BIDS App. The function processes each subject,
+computes a quality metric, and writes the result as a TSV file:
+
+```{r what-you-write, eval = FALSE}
+participant <- function(ctx, smooth_fwhm = 6, metric = c("snr", "tsnr")) {
+  metric <- match.arg(metric)
+
+  for (sub in ctx$subjects()) {
+    bold_files <- ctx$files(suffix = "bold", extension = ".nii.gz")
+    sub_files  <- bold_files[bold_files$subject == sub, ]
+
+    result <- data.frame(
+      subject = sub,
+      metric  = metric,
+      value   = compute_metric(sub_files$path, smooth_fwhm)
+    )
+
+    ctx$write_tsv(
+      ctx$out_file(sub = sub, desc = "qc", suffix = "metrics", ext = ".tsv"),
+      result
+    )
+  }
+}
+```
+
+That's it. No argument parser, no path construction logic, no JSON
+boilerplate. From this single function, bidsappr generates:
+
+- A CLI with `--smooth-fwhm` (numeric, default 6) and
+  `--metric` (choice of "snr" or "tsnr") — derived from the function
+  signature
+- Correct BIDS derivatives output paths under
+  `<output_dir>/<app_name>/sub-XX/`
+- A `dataset_description.json` with the required `GeneratedBy` metadata
+- Participant filtering via `--participant_label`
+- Standard exit codes (0 for success, 1 for errors, 17 for unsupported
+  analysis level, 64 for bad arguments, 65 for validation failure)
+
+The rest of this vignette shows how this works, step by step.
+
+## A working example
+
+Let's build a real app and run it. We'll work in a temporary directory
+with a small BIDS dataset.
+
+### Set up a test dataset
+
+```{r create-bids}
+bids_dir <- file.path(tempdir(), "bids")
+out_dir  <- file.path(tempdir(), "output")
+
+dir.create(bids_dir, showWarnings = FALSE)
+jsonlite::write_json(
+  list(Name = "Example", BIDSVersion = "1.10.0", DatasetType = "raw"),
+  file.path(bids_dir, "dataset_description.json"),
+  auto_unbox = TRUE
+)
+
+for (sub in c("01", "02", "03")) {
+  func <- file.path(bids_dir, paste0("sub-", sub), "func")
+  dir.create(func, recursive = TRUE, showWarnings = FALSE)
+  file.create(file.path(func, sprintf("sub-%s_task-rest_bold.nii.gz", sub)))
+}
+```
+
+That gives us three subjects, each with one BOLD file.
+
+### Write the app
+
+The simplest BIDS App is a directory containing a file called `app.R`
+that defines a `participant()` function. Here's ours:
+
+```{r write-app-file, include = FALSE}
+app_dir <- file.path(tempdir(), "qcapp")
+dir.create(app_dir, showWarnings = FALSE)
+writeLines(con = file.path(app_dir, "app.R"), c(
+  'participant <- function(ctx, threshold = 0.5, metric = c("snr", "tsnr")) {',
+  '  metric <- match.arg(metric)',
+  '  for (sub in ctx$subjects()) {',
+  '    ctx$log_info(sprintf("Computing %s for sub-%s", metric, sub))',
+  '    result <- data.frame(subject = sub, metric = metric, value = runif(1, 10, 50))',
+  '    ctx$write_tsv(',
+  '      ctx$out_file(sub = sub, desc = "qc", suffix = "metrics", ext = ".tsv"),',
+  '      result',
+  '    )',
+  '  }',
+  '  invisible(TRUE)',
+  '}'
+))
+```
+
+```{r show-app-code, echo = FALSE, comment = ""}
+cat(readLines(file.path(app_dir, "app.R")), sep = "\n")
+```
+
+Three things to notice:
+
+1. **`ctx` is the only interface.** It provides the subject list, builds
+   output paths, and writes files. You never construct a file path by hand.
+
+2. **`metric = c("snr", "tsnr")` is a choice parameter.** bidsappr sees
+   a character vector with more than one element and creates a CLI flag
+   that accepts only those values, with the first as the default. This
+   follows the same convention as `match.arg()`.
+
+3. **`threshold = 0.5` is a numeric parameter.** bidsappr infers the type
+   from the default value and generates `--threshold <number>`.
+
+### Run it
+
+`main()` is the runtime engine. Point it at the app directory and pass
+command-line arguments as a character vector:
+
+```{r run-app}
+status <- main(
+  app_dir = app_dir,
+  argv = c(bids_dir, out_dir, "participant",
+           "--metric", "tsnr",
+           "--participant_label", "01,02")
+)
+```
+
+The return value is an exit code — 0 means success:
+
+```{r check-status}
+status
+```
+
+### What the framework did
+
+Behind the scenes, `main()` performed five steps:
+
+**1. Parsed the CLI.** The three positional arguments (`bids_dir`,
+`out_dir`, `"participant"`) were extracted, along with the standard
+`--participant_label` flag and the app-specific `--metric` flag (which
+bidsappr knew was a choice between "snr" and "tsnr" because it read the
+function signature).
+
+**2. Built a context object.** The `ctx` passed to your function knows
+the input dataset location, the output root, which subjects to process,
+and how to construct compliant output paths.
+
+**3. Wrote derivatives metadata.** A `dataset_description.json` appeared
+in the output directory before your function was called:
+
+```{r show-description}
+desc <- jsonlite::read_json(
+  file.path(out_dir, "qcapp", "dataset_description.json")
+)
+str(desc, max.level = 2)
+```
+
+`DatasetType` is `"derivative"` and `GeneratedBy` records the app name —
+both required by the BIDS specification for derived datasets.
+
+**4. Filtered subjects.** We asked for `--participant_label 01,02`, so
+only two subjects were processed, even though the dataset has three:
+
+```{r show-outputs}
+list.files(file.path(out_dir, "qcapp"), pattern = "\\.tsv$", recursive = TRUE)
+```
+
+**5. Dispatched to `participant()`.** Your function ran with the parsed
+parameters (`metric = "tsnr"`, `threshold = 0.5`) passed as regular R
+arguments. If it had thrown an error, `main()` would have returned exit
+code 1 instead of 0.
+
+## How function signatures become CLI flags
+
+This is the central design idea. bidsappr reads `formals()` of your
+function and applies a small set of rules:
+
+| R default | CLI behavior |
+|-----------|-------------|
+| `x = 6` | `--x <number>` (default: 6) |
+| `x = 6L` | `--x <integer>` (default: 6) |
+| `x = TRUE` | `--x` / `--no-x` (flag) |
+| `x = "foo"` | `--x <string>` (default: "foo") |
+| `x = c("a", "b")` | `--x {a, b}` (choice; default: "a") |
+| `x` (no default) | `--x <string>` (required) |
+
+The character-vector rule is the key insight. In R, writing
+`method = c("fast", "slow")` is the standard idiom for constrained
+choices — it's what `match.arg()` expects. bidsappr reads the same
+convention and produces a CLI choice parameter automatically.
+
+You can inspect what bidsappr infers from any function:
+
+```{r inspect-spec}
+f <- function(ctx, smooth = 6, method = c("fast", "slow"), denoise = TRUE) {}
+
+spec <- bidsappr:::fun_to_arg_spec(f)
+data.frame(
+  name    = vapply(spec, `[[`, "", "name"),
+  type    = vapply(spec, `[[`, "", "type"),
+  default = vapply(spec, function(s) paste(s$default, collapse = ", "), "")
+)
+```
+
+Underscores in parameter names become hyphens on the CLI
+(`smooth_fwhm` becomes `--smooth-fwhm`), and both forms are accepted.
+
+## The context object
+
+`ctx` is a lightweight S3 list. It has no dependencies beyond base R.
+Here's what it looks like when you print it:
+
+```{r ctx-print}
+ctx <- ctx_new(
+  bids_dir       = bids_dir,
+  output_dir     = file.path(tempdir(), "ctx_demo"),
+  analysis_level = "participant",
+  app_name       = "demo",
+  app_version    = "0.1.0"
+)
+ctx
+```
+
+The methods you'll use most:
+
+**Querying the dataset:**
+
+```{r ctx-subjects}
+# Which subjects to process (respects --participant_label filtering)
+ctx$subjects()
+```
+
+```{r ctx-files}
+# Find files matching BIDS entities — returns a data frame
+ctx$files(suffix = "bold")
+```
+
+**Writing outputs:**
+
+```{r ctx-outfile}
+# Build a BIDS-compliant output path (parent directories created automatically)
+ctx$out_file(sub = "01", desc = "qc", suffix = "metrics", ext = ".tsv")
+```
+
+`ctx$write_tsv(path, df)` and `ctx$write_json(path, x)` write data to
+disk, creating intermediate directories as needed.
+
+**Logging:**
+
+`ctx$log_info()`, `ctx$log_warn()`, and `ctx$log_error()` write to
+stderr. Info messages are suppressed when `--no-verbose` is passed.
+
+## Scaffolding a production app
+
+For deployment, you'll want a proper R package with dependency management
+and a Dockerfile. `new_app()` generates the full structure:
+
+```{r scaffold}
+pkg_path <- file.path(tempdir(), "mypipeline")
+new_app(pkg_path, app_name = "mypipeline")
+```
+
+```{r scaffold-files, echo = FALSE, comment = ""}
+files <- list.files(pkg_path, recursive = TRUE, all.files = TRUE)
+files <- files[!grepl("^\\.git", files)]
+cat(files, sep = "\n")
+```
+
+You get a DESCRIPTION, NAMESPACE, a stub `participant()` function, a
+container entrypoint (`inst/run`), a Dockerfile, and a smoke test. The
+entrypoint is four lines:
+
+```{r show-entrypoint, echo = FALSE, comment = ""}
+cat(readLines(file.path(pkg_path, "inst", "run")), sep = "\n")
+```
+
+From here, you edit `R/participant.R`, add parameters to the signature
+(they become CLI flags), install with `pak::local_install()`, and build
+the container with `docker build -f docker/Dockerfile .`
+
+### Package mode vs. directory mode
+
+The scaffold uses **package mode** — the app is an installed R package
+and the entrypoint calls `main(app_pkg = "mypipeline")`. This gives you
+versioning, dependency declarations, and roxygen documentation.
+
+**Directory mode** (`main(app_dir = "/opt/app")`) skips all of that. A
+single `app.R` file is the entire app. This is useful for prototyping,
+for lightweight adapters, and for monorepo setups where many apps live as
+subdirectories of one repository with a shared base image.
+
+## Group-level analysis
+
+If your pipeline needs a second pass across all subjects, define
+`group()` alongside `participant()`:
+
+```{r group-example, eval = FALSE}
+group <- function(ctx, method = c("mean", "median")) {
+  method <- match.arg(method)
+  metrics <- ctx$collect(desc = "qc", suffix = "metrics", ext = ".tsv")
+  summary <- aggregate(value ~ metric, data = metrics, FUN = method)
+  ctx$write_tsv(
+    ctx$out_file(desc = "group", suffix = "summary", ext = ".tsv"),
+    summary
+  )
+}
+```
+
+Users invoke it with `myapp /bids /output group --method median`. If
+group-level analysis is requested but no `group()` function exists,
+bidsappr returns exit code 17 (unsupported analysis level).
+
+## Custom metadata
+
+To add fields like `HowToAcknowledge` to the generated
+`dataset_description.json`, define `app_meta()`:
+
+```{r meta-example, eval = FALSE}
+app_meta <- function() {
+  list(
+    how_to_acknowledge = "Please cite Example Lab, 2026.",
+    generated_by_extra = list(CodeURL = "https://github.com/org/mypipeline")
+  )
+}
+```
+
+This is merged over the defaults. You only override what you need.
+
+## Summary
+
+Building a BIDS App with bidsappr is three steps:
+
+1. Write `participant(ctx, ...)` — your parameters become the CLI.
+2. Use `ctx` to find inputs, write outputs, and log messages.
+3. Run with `main()` or deploy with the scaffolded Dockerfile.
+
+The framework parses arguments, constructs contexts, writes metadata,
+validates inputs, handles errors, and returns correct exit codes. You
+write the science.
+
+```{r cleanup, include = FALSE}
+unlink(c(bids_dir, out_dir, app_dir, pkg_path,
+         file.path(tempdir(), "ctx_demo")),
+       recursive = TRUE)
+```

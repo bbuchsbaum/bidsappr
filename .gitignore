@@ -1,0 +1,12 @@
+/doc/
+/Meta/
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+inst/doc
+*.o
+*.so
+*.dll
+.omc/
+.claude/

@@ -1,0 +1,10 @@
+^\.omc$
+^\.github$
+^\.claude$
+^bidsappr\.Rproj$
+^LICENSE\.md$
+^\.vscode$
+^_pkgdown\.yml$
+^pkgdown$
+^doc$
+^Meta$

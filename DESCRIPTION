@@ -1,0 +1,27 @@
+Package: bidsappr
+Type: Package
+Title: Infrastructure for Building BIDS Apps in R
+Version: 0.1.0
+Authors@R: person("Bradley", "Buchsbaum", email = "brad.buchsbaum@gmail.com",
+                  role = c("aut", "cre"))
+Description: Infrastructure and runtime support for building containerized BIDS
+    Apps in R. Provides automatic CLI parsing derived from function signatures,
+    BIDS-aware context objects, derivatives metadata handling, minimal validation,
+    and app scaffolding. Developers write participant() and optionally group()
+    functions; the framework handles everything else.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 7.3.3
+Depends: R (>= 4.1.0)
+Imports:
+    jsonlite,
+    utils
+Suggests:
+    knitr,
+    rmarkdown,
+    testthat (>= 3.0.0),
+    withr
+VignetteBuilder: knitr
+Config/testthat/edition: 3
+Config/Needs/website: albersdown
